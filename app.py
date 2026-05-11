@@ -1,5 +1,6 @@
 import logging
 import uuid
+import mimetypes
 from typing import Literal
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 import httpx
@@ -22,6 +23,37 @@ app = FastAPI(
 WHISPER_URL = os.getenv("WHISPER_URL", "http://whisper:9000/asr")
 MAX_FILE_SIZE = int(os.getenv("MAX_FILE_SIZE", 100 * 1024 * 1024))  # 100 MB default
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", 300))
+
+AUDIO_EXTENSIONS = {
+    ".aac",
+    ".aiff",
+    ".amr",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".oga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".webm",
+}
+
+
+def get_audio_content_type(file: UploadFile) -> str | None:
+    """Return an audio content type from the upload header or filename."""
+    if file.content_type and file.content_type.startswith("audio/"):
+        return file.content_type
+
+    if file.filename:
+        guessed_type, _ = mimetypes.guess_type(file.filename)
+        if guessed_type and guessed_type.startswith("audio/"):
+            return guessed_type
+
+        _, ext = os.path.splitext(file.filename.lower())
+        if ext in AUDIO_EXTENSIONS:
+            return f"audio/{ext.lstrip('.')}"
+
+    return None
 
 
 @app.get("/health")
@@ -47,16 +79,28 @@ async def transcribe(
         language,
     )
 
-    # Validate content type is audio
-    if not file.content_type or not file.content_type.startswith("audio/"):
+    audio_content_type = get_audio_content_type(file)
+
+    # Validate content type is audio. Some OpenAI-compatible clients omit the
+    # multipart part content type, so fall back to known audio file extensions.
+    if not audio_content_type:
         logger.warning(
-            "[%s] Invalid content type: %s (expected audio/*)",
+            "[%s] Invalid content type: %s for file %s (expected audio/*)",
             request_id,
             file.content_type,
+            file.filename,
         )
         raise HTTPException(
             status_code=400,
             detail=f"Expected audio file, got {file.content_type or 'unknown'}",
+        )
+    if audio_content_type != file.content_type:
+        logger.info(
+            "[%s] Using inferred content type %s for file %s (upload content type: %s)",
+            request_id,
+            audio_content_type,
+            file.filename,
+            file.content_type,
         )
 
     params = {
@@ -99,7 +143,7 @@ async def transcribe(
                     "audio_file": (
                         file.filename,
                         audio,
-                        file.content_type,
+                        audio_content_type,
                     )
                 },
             )
